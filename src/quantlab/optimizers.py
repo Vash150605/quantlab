@@ -1,91 +1,112 @@
-"""Markowitz portfolios: closed forms from Lagrange multipliers, and a numerical check.
-
-Notation: mu = expected returns (p,), cov = covariance matrix (p, p), w = weights (p,).
-The closed forms allow short positions (negative weights); there is no long-only constraint.
-"""
-from __future__ import annotations
-
+"""Portfolio weights. Weights add up to 1; negative weights (short selling) are
+allowed unless the function says long-only."""
 import numpy as np
 from scipy.optimize import minimize
 
 
-def min_variance_weights(cov: np.ndarray) -> np.ndarray:
-    """Global minimum-variance portfolio: w = S^-1 1 / (1' S^-1 1).
+def min_variance_weights(cov):
+    """Global minimum-variance portfolio: weights = cov^-1 1, scaled to add up to 1."""
+    cov = np.asarray(cov, dtype=float)
+    ones = np.ones(len(cov))
 
-    Example: cov = diag(0.04, 0.01) gives w = [0.2, 0.8].
-    """
-    x = np.linalg.solve(cov, np.ones(len(cov)))  # solve, don't invert
-    return x / x.sum()
+    weights = np.linalg.solve(cov, ones)     # better than calculating inv(cov)
+    return weights / weights.sum()
 
 
-def target_return_weights(mu: np.ndarray, cov: np.ndarray, m: float) -> np.ndarray:
-    """Minimum variance subject to sum(w) = 1 and mu'w = m.
-
-    w = lam * S^-1 1 + gam * S^-1 mu, with A = 1'S^-1 1, B = 1'S^-1 mu, C = mu'S^-1 mu,
-    D = A*C - B^2, lam = (C - B*m)/D, gam = (A*m - B)/D.
-    """
+def target_return_weights(mu, cov, target_return):
+    """Lowest-risk weights that add up to 1 and give the chosen expected return."""
+    mu = np.asarray(mu, dtype=float)
+    cov = np.asarray(cov, dtype=float)
     ones = np.ones(len(mu))
-    Si1, Sim = np.linalg.solve(cov, ones), np.linalg.solve(cov, mu)
-    A, B, C = ones @ Si1, ones @ Sim, mu @ Sim
-    D = A * C - B**2
-    lam, gam = (C - B * m) / D, (A * m - B) / D
-    return lam * Si1 + gam * Sim
+
+    cov_inv_ones = np.linalg.solve(cov, ones)
+    cov_inv_mu = np.linalg.solve(cov, mu)
+
+    # the three numbers in the Markowitz formula
+    A = ones @ cov_inv_ones
+    B = ones @ cov_inv_mu
+    C = mu @ cov_inv_mu
+    D = A * C - B ** 2
+    if abs(D) < 1e-14:
+        raise ValueError("no unique solution for these inputs")
+
+    lam = (C - B * target_return) / D
+    gam = (A * target_return - B) / D
+    return lam * cov_inv_ones + gam * cov_inv_mu
 
 
-def tangency_weights(mu: np.ndarray, cov: np.ndarray, rf: float = 0.0) -> np.ndarray:
-    """Maximum-Sharpe portfolio: w proportional to S^-1 (mu - rf), scaled to sum to 1."""
-    x = np.linalg.solve(cov, mu - rf)
-    return x / x.sum()
+def tangency_weights(mu, cov, risk_free_rate=0.0):
+    """Maximum-Sharpe portfolio: weights = cov^-1 (mu - rf), scaled to add up to 1."""
+    mu = np.asarray(mu, dtype=float)
+    cov = np.asarray(cov, dtype=float)
+
+    weights = np.linalg.solve(cov, mu - risk_free_rate)
+    total = weights.sum()
+    if abs(total) < 1e-14:
+        raise ValueError("weights cannot be scaled to add up to 1")
+    return weights / total
 
 
-def solve_numeric(mu: np.ndarray, cov: np.ndarray, m: float, long_only: bool = False) -> np.ndarray:
-    """Same problem as target_return_weights, solved by scipy (SLSQP). Used as a check."""
+def solve_numeric(mu, cov, target_return, long_only=False):
+    """Same problem as target_return_weights, solved by SciPy. Used as a check.
+
+    With long_only=True every weight is kept between 0 and 1.
+    """
+    mu = np.asarray(mu, dtype=float)
+    cov = np.asarray(cov, dtype=float)
     p = len(mu)
-    cons = [
+
+    constraints = [
         {"type": "eq", "fun": lambda w: w.sum() - 1.0},
-        {"type": "eq", "fun": lambda w: w @ mu - m},
+        {"type": "eq", "fun": lambda w: w @ mu - target_return},
     ]
     bounds = [(0.0, 1.0)] * p if long_only else None
-    res = minimize(
-        lambda w: w @ cov @ w,
-        np.ones(p) / p,
-        jac=lambda w: 2 * cov @ w,
-        constraints=cons,
+
+    result = minimize(
+        lambda w: w @ cov @ w,               # portfolio variance
+        np.ones(p) / p,                      # start from equal weights
+        constraints=constraints,
         bounds=bounds,
         method="SLSQP",
         options={"ftol": 1e-12, "maxiter": 500},
     )
-    if not res.success:
-        raise RuntimeError(f"solver failed: {res.message}")
-    return res.x
+    if not result.success:
+        raise RuntimeError(f"solver failed: {result.message}")
+    return result.x
 
 
-def portfolio_stats(w: np.ndarray, mu: np.ndarray, cov: np.ndarray) -> tuple[float, float]:
-    """Return (expected return, volatility) of a portfolio."""
-    return float(w @ mu), float(np.sqrt(w @ cov @ w))
-
-
-def frontier(mu: np.ndarray, cov: np.ndarray, targets: np.ndarray):
-    """Efficient frontier: for each target return, the minimum-variance weights.
-
-    Returns (vols, weights) with weights of shape (len(targets), p).
-    """
-    W = np.array([target_return_weights(mu, cov, m) for m in targets])
-    vols = np.sqrt(np.einsum("ij,jk,ik->i", W, cov, W))
-    return vols, W
-
-def min_variance_long_only(cov: np.ndarray) -> np.ndarray:
-    """Minimum variance with sum(w) = 1 and 0 <= w <= 1. No closed form; solved by SLSQP."""
+def min_variance_long_only(cov):
+    """Minimum variance with weights between 0 and 1. No formula, so SciPy solves it."""
+    cov = np.asarray(cov, dtype=float)
     p = len(cov)
-    res = minimize(
+
+    result = minimize(
         lambda w: w @ cov @ w,
         np.ones(p) / p,
-        jac=lambda w: 2 * cov @ w,
         constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1.0}],
         bounds=[(0.0, 1.0)] * p,
         method="SLSQP",
         options={"ftol": 1e-12, "maxiter": 500},
     )
-    if not res.success:
-        raise RuntimeError(f"solver failed: {res.message}")
-    return np.clip(res.x, 0.0, None) / np.clip(res.x, 0.0, None).sum()
+    if not result.success:
+        raise RuntimeError(f"solver failed: {result.message}")
+
+    weights = np.clip(result.x, 0.0, None)   # remove tiny negative rounding errors
+    return weights / weights.sum()
+
+
+def portfolio_stats(weights, mu, cov):
+    """Expected return and volatility of a portfolio."""
+    expected_return = float(weights @ mu)
+    volatility = float(np.sqrt(weights @ cov @ weights))
+    return expected_return, volatility
+
+
+def frontier(mu, cov, targets):
+    """Efficient frontier: minimum-variance weights for each target return.
+
+    Returns (vols, weights); weights has one row per target.
+    """
+    weights = np.array([target_return_weights(mu, cov, m) for m in targets])
+    vols = np.sqrt(np.sum((weights @ cov) * weights, axis=1))
+    return vols, weights

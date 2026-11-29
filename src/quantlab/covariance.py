@@ -1,77 +1,114 @@
-"""Covariance estimators and the Marchenko-Pastur reference distribution."""
-from __future__ import annotations
-
+"""Covariance estimators and the Marchenko-Pastur distribution."""
 import numpy as np
 
-from quantlab.stats import cov_vec
+
+def sample_cov(X):
+    """The usual sample covariance matrix (rows = observations, columns = assets)."""
+    X = np.asarray(X, dtype=float)
+    return np.atleast_2d(np.cov(X, rowvar=False, ddof=1))
 
 
-def sample_cov(X: np.ndarray) -> np.ndarray:
-    """Sample covariance, Xc'Xc / (n-1)."""
-    return cov_vec(X)
+def ledoit_wolf_loop(X):
+    """Ledoit-Wolf covariance, written with a loop so each step is visible.
 
-
-def ledoit_wolf_loop(X: np.ndarray):
-    """Ledoit-Wolf shrinkage toward m*I, written with a literal loop over t (slow).
-
-    With demeaned rows x_t and S = (1/n) sum x_t x_t' (note 1/n):
-    m = tr(S)/p,  d2 = ||S - mI||^2,  b2_bar = (1/n^2) sum_t ||x_t x_t' - S||^2,
-    b2 = min(b2_bar, d2),  delta = b2/d2,  Sigma* = delta*m*I + (1-delta)*S,
-    where ||A||^2 = tr(AA')/p.
+    The sample covariance is pulled towards a diagonal target. This makes the
+    estimate more stable when the number of assets is large.
+    Returns (shrunk matrix, shrinkage between 0 and 1).
     """
     X = np.asarray(X, dtype=float)
     n, p = X.shape
-    Xc = X - X.mean(axis=0)
-    S = Xc.T @ Xc / n
-    m = np.trace(S) / p
-    d2 = np.sum((S - m * np.eye(p)) ** 2) / p
-    b2_bar = sum(np.sum((np.outer(x, x) - S) ** 2) / p for x in Xc) / n**2
-    b2 = min(b2_bar, d2)
-    delta = b2 / d2
-    return delta * m * np.eye(p) + (1 - delta) * S, delta
+
+    X_centred = X - X.mean(axis=0)
+    sample_matrix = X_centred.T @ X_centred / n          # Ledoit-Wolf divides by n, not n-1
+
+    # target: same average variance on the diagonal, zeros elsewhere
+    average_variance = np.trace(sample_matrix) / p
+    target = average_variance * np.eye(p)
+
+    # how far the sample matrix is from the target
+    distance = np.sum((sample_matrix - target) ** 2) / p
+    if distance < 1e-14:
+        return target, 1.0
+
+    # how noisy the sample matrix is: look at one observation at a time
+    total = 0.0
+    for row in X_centred:
+        difference = np.outer(row, row) - sample_matrix
+        total += np.sum(difference ** 2)
+    noise = total / (n ** 2 * p)
+
+    shrinkage = np.clip(noise / distance, 0.0, 1.0)
+    shrunk = (1 - shrinkage) * sample_matrix + shrinkage * target
+    return shrunk, float(shrinkage)
 
 
-def ledoit_wolf(X: np.ndarray):
-    """Same as ledoit_wolf_loop, without the loop. Returns (Sigma_star, delta)."""
+def ledoit_wolf(X):
+    """Ledoit-Wolf covariance without the Python loop (same answer, faster)."""
     X = np.asarray(X, dtype=float)
     n, p = X.shape
-    Xc = X - X.mean(axis=0)
-    S = Xc.T @ Xc / n
-    m = np.trace(S) / p
-    d2 = np.sum((S - m * np.eye(p)) ** 2) / p
-    b2_bar = (np.sum(np.sum(Xc**2, axis=1) ** 2) / n - np.sum(S**2)) / (n * p)
-    b2 = min(b2_bar, d2)
-    delta = b2 / d2
-    return delta * m * np.eye(p) + (1 - delta) * S, delta
+
+    X_centred = X - X.mean(axis=0)
+    sample_matrix = X_centred.T @ X_centred / n
+
+    average_variance = np.trace(sample_matrix) / p
+    target = average_variance * np.eye(p)
+
+    distance = np.sum((sample_matrix - target) ** 2) / p
+    if distance < 1e-14:
+        return target, 1.0
+
+    # the loop above, written as one line: sum of (row.row)^2 minus n * sum(S^2)
+    row_sizes = np.sum(X_centred ** 2, axis=1)
+    noise = (np.sum(row_sizes ** 2) - n * np.sum(sample_matrix ** 2)) / (n ** 2 * p)
+
+    shrinkage = np.clip(noise / distance, 0.0, 1.0)
+    shrunk = (1 - shrinkage) * sample_matrix + shrinkage * target
+    return shrunk, float(shrinkage)
 
 
-def ewma_cov(X: np.ndarray, lam: float = 0.94, init: int = 30) -> np.ndarray:
-    """RiskMetrics EWMA covariance: S_t = lam * S_{t-1} + (1 - lam) * x_t x_t'.
+def ewma_cov(X, lam=0.94, init=30):
+    """Exponentially weighted covariance: recent rows count more than old rows.
 
-    Starts from the sample covariance of the first `init` rows, then updates through the
-    LAST row, so the result is the estimate to use for the next day. Pass only the
-    estimation window in a backtest: the demeaning uses the whole array given.
+    The first `init` rows give the starting matrix. After that each new row r updates it:
+        S = lam * S + (1 - lam) * r r'
     """
     X = np.asarray(X, dtype=float)
-    Xc = X - X.mean(axis=0)
-    S = np.cov(Xc[:init], rowvar=False)
-    for t in range(init, len(Xc)):
-        S = lam * S + (1 - lam) * np.outer(Xc[t], Xc[t])
+    if not 0 <= lam < 1:
+        raise ValueError("lam must be at least 0 and less than 1")
+    if init < 2 or init > len(X):
+        raise ValueError("init must be between 2 and the number of rows in X")
+
+    X_centred = X - X.mean(axis=0)
+
+    # starting matrix from the first `init` rows
+    first_rows = X_centred[:init] - X_centred[:init].mean(axis=0)
+    S = first_rows.T @ first_rows / (init - 1)
+
+    for t in range(init, len(X_centred)):
+        row = X_centred[t]
+        S = lam * S + (1 - lam) * np.outer(row, row)
     return S
 
 
-def mp_edges(n: int, p: int, sigma2: float = 1.0) -> tuple[float, float]:
-    """Marchenko-Pastur support for the eigenvalues of a sample covariance of pure noise."""
+def mp_edges(n, p, sigma2=1.0):
+    """Lower and upper Marchenko-Pastur limits for the eigenvalues of pure noise."""
+    if n <= 0 or p <= 0 or sigma2 <= 0:
+        raise ValueError("n, p and sigma2 must all be positive")
     q = p / n
-    return sigma2 * (1 - np.sqrt(q)) ** 2, sigma2 * (1 + np.sqrt(q)) ** 2
+    lower = sigma2 * (1 - np.sqrt(q)) ** 2
+    upper = sigma2 * (1 + np.sqrt(q)) ** 2
+    return lower, upper
 
 
-def mp_density(x: np.ndarray, n: int, p: int, sigma2: float = 1.0) -> np.ndarray:
-    """Marchenko-Pastur density: sqrt((l+ - x)(x - l-)) / (2 pi sigma2 q x) inside the edges."""
+def mp_density(x, n, p, sigma2=1.0):
+    """Marchenko-Pastur density at the values x (zero outside the two limits)."""
+    lower, upper = mp_edges(n, p, sigma2)
     q = p / n
-    lo, hi = mp_edges(n, p, sigma2)
+
     x = np.asarray(x, dtype=float)
-    out = np.zeros_like(x)
-    inside = (x > lo) & (x < hi)
-    out[inside] = np.sqrt((hi - x[inside]) * (x[inside] - lo)) / (2 * np.pi * sigma2 * q * x[inside])
-    return out
+    density = np.zeros_like(x)
+    inside = (x > lower) & (x < upper)
+    density[inside] = np.sqrt((upper - x[inside]) * (x[inside] - lower)) / (
+        2 * np.pi * sigma2 * q * x[inside]
+    )
+    return density
