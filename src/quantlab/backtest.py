@@ -1,99 +1,104 @@
-"""Walk-forward backtest with transaction costs and turnover. No look-ahead.
+"""Walk-forward backtest with transaction costs. No look-ahead.
 
-Returns passed in are SIMPLE returns (portfolio return = weighted sum of asset returns).
+The returns passed in are SIMPLE returns, so a portfolio's return is the
+weighted sum of the asset returns.
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 
 from quantlab.covariance import ledoit_wolf, sample_cov
-from quantlab.optimizers import min_variance_long_only, min_variance_weights, tangency_weights
+from quantlab.optimizers import min_variance_long_only, min_variance_weights
 
 
-def walk_forward(
-    returns: pd.DataFrame,
-    weight_fn,
-    window: int = 252,
-    rebalance: int = 21,
-    cost: float = 0.001,
-) -> pd.DataFrame:
-    """Run a strategy through history.
+def walk_forward(returns, weight_fn, window=252, rebalance=21, cost=0.001):
+    """Run a strategy through history, one day at a time.
 
-    weight_fn(X) -> weights summing to 1, where X is the (window x assets) array of returns.
-    On a rebalance day t the weights use ONLY rows t-window .. t-1 and are applied to day t.
-    Between rebalances the weights drift with returns. Turnover at a rebalance is
-    sum|w_new - w_drifted|, and the cost (cost x turnover) is deducted from that day's return.
+    weight_fn(X) gives the weights (adding up to 1) from X, the last `window` days of returns.
+    On a rebalance day t the weights use only rows t-window .. t-1 (never day t itself).
+    Between rebalances the weights drift with the market. At a rebalance:
+        turnover = sum of |new weights - drifted weights|
+        cost paid = cost x turnover, taken off that day's return.
 
-    Output (indexed by date, starting after the first window):
-    ret = net of costs, gross = before costs, turnover, cost.
+    Returns a table (one row per day, starting after the first window):
+        ret = after costs, gross = before costs, turnover, cost
     """
     R = returns.to_numpy()
-    n, p = R.shape
+    n = len(R)
+
     gross = np.full(n, np.nan)
     net = np.full(n, np.nan)
-    turn = np.zeros(n)
-    w = None
+    turnover = np.zeros(n)
+    weights = None
+
     for t in range(window, n):
+        # rebalance on the first day and then every `rebalance` days
         if (t - window) % rebalance == 0:
-            w_new = weight_fn(R[t - window : t])            # rows up to t-1 only
-            turn[t] = np.abs(w_new - (w if w is not None else 0.0)).sum()
-            w = w_new
-        gross[t] = w @ R[t]
-        net[t] = gross[t] - cost * turn[t]
-        w = w * (1 + R[t])                                  # drift with the day's returns
-        w = w / w.sum()
+            new_weights = weight_fn(R[t - window : t])        # past data only
+            old_weights = 0.0 if weights is None else weights  # first time: coming from cash
+            turnover[t] = np.abs(new_weights - old_weights).sum()
+            weights = new_weights
+
+        gross[t] = weights @ R[t]
+        net[t] = gross[t] - cost * turnover[t]
+
+        # weights drift: assets that did well become a bigger part of the portfolio
+        weights = weights * (1 + R[t])
+        weights = weights / weights.sum()
+
     out = pd.DataFrame(
-        {"ret": net, "gross": gross, "turnover": turn, "cost": cost * turn},
+        {"ret": net, "gross": gross, "turnover": turnover, "cost": cost * turnover},
         index=returns.index,
     )
     return out.iloc[window:]
 
 
-# ---- strategies: each maps a (window x assets) array of simple returns to weights ----
+# ---- strategies: each takes (window x assets) returns and gives weights ----
 
-def equal_weight(X: np.ndarray) -> np.ndarray:
-    """1/N: no estimation at all."""
-    return np.ones(X.shape[1]) / X.shape[1]
+def equal_weight(X):
+    """1/N: the same weight for every asset, no estimation."""
+    p = X.shape[1]
+    return np.ones(p) / p
 
 
-def minvar_sample(X: np.ndarray) -> np.ndarray:
-    """Minimum variance from the sample covariance (shorting allowed)."""
+def minvar_sample(X):
+    """Minimum variance using the sample covariance (short selling allowed)."""
     return min_variance_weights(sample_cov(X))
 
 
-def minvar_lw(X: np.ndarray) -> np.ndarray:
-    """Minimum variance from the Ledoit-Wolf covariance (shorting allowed)."""
+def minvar_lw(X):
+    """Minimum variance using the Ledoit-Wolf covariance (short selling allowed)."""
     return min_variance_weights(ledoit_wolf(X)[0])
 
 
-def minvar_lw_long_only(X: np.ndarray) -> np.ndarray:
-    """Minimum variance from the Ledoit-Wolf covariance, long-only."""
+def minvar_lw_long_only(X):
+    """Minimum variance using the Ledoit-Wolf covariance, no short selling."""
     return min_variance_long_only(ledoit_wolf(X)[0])
 
 
-def make_shrunk_mv(k: float = 0.5, rf: float = 0.0, max_gross: float = 3.0):
-    """Tangency-type weights with Ledoit-Wolf covariance and shrunk means.
+def make_shrunk_mv(k=0.5, rf=0.0, max_gross=3.0):
+    """Build a max-Sharpe strategy that uses shrunk average returns.
 
-    Means are pulled toward their cross-sectional average: mu_s = (1-k) mu + k mean(mu).
-    Because the tangency weights are scaled by 1' S^-1 (mu_s - rf), they explode when that
-    sum is close to zero and are invalid when it is not positive. So the strategy falls back
-    to minimum variance when the sum is not positive or when the gross exposure
-    sum|w| would exceed max_gross. The returned function counts its calls and fallbacks in
-    `.stats`. These rules were fixed before looking at any real-data results.
+    Average returns are pulled towards their overall average:
+        mu_shrunk = (1 - k) * mu + k * mean(mu)
+    The weights are not always usable, so the strategy falls back to minimum variance when
+      - the weights cannot be scaled to add up to 1 (their raw sum is not positive), or
+      - the total size of the positions, sum |w|, is above max_gross.
+    The function it returns counts its calls and fallbacks in `.stats`.
     """
     stats = {"calls": 0, "fallbacks": 0}
 
-    def shrunk_mv(X: np.ndarray) -> np.ndarray:
+    def shrunk_mv(X):
         stats["calls"] += 1
         cov = ledoit_wolf(X)[0]
         mu = X.mean(axis=0)
-        mu_s = (1 - k) * mu + k * mu.mean()
-        x = np.linalg.solve(cov, mu_s - rf)
-        if x.sum() > 0:
-            w = x / x.sum()
-            if np.abs(w).sum() <= max_gross:
-                return w
+        mu_shrunk = (1 - k) * mu + k * mu.mean()
+
+        raw = np.linalg.solve(cov, mu_shrunk - rf)
+        if raw.sum() > 0:
+            weights = raw / raw.sum()
+            if np.abs(weights).sum() <= max_gross:
+                return weights
+
         stats["fallbacks"] += 1
         return min_variance_weights(cov)
 
