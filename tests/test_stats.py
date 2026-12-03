@@ -7,6 +7,7 @@ from quantlab.diagnostics import (
     autocorr_table,
     avg_pairwise_corr,
     fit_t,
+    jarque_bera_table,
     moment_table,
     rolling_vol,
     tail_counts,
@@ -184,3 +185,12 @@ def test_fit_t_finds_fat_and_thin_tails():
 
     assert 3.0 < out.loc["fat", "df"] < 5.5
     assert out.loc["normal", "df"] > 20
+
+def test_jarque_bera_reject_is_a_true_bool():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"a": rng.standard_t(3, 5000), "b": rng.standard_t(3, 5000)})
+
+    out = jarque_bera_table(df)
+
+    assert out["reject"].dtype == bool
+    assert out["reject"].sum() == 2          # both are heavy-tailed, so both reject

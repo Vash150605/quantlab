@@ -25,7 +25,7 @@ def jarque_bera_table(returns: pd.DataFrame, alpha: float = 0.05) -> pd.DataFram
     rows = {}
     for col in returns.columns:
         stat, p_value = stats.jarque_bera(returns[col].dropna())
-        rows[col] = {"JB": stat, "p_value": p_value, "reject": p_value < alpha}
+        rows[col] = {"JB": float(stat), "p_value": float(p_value), "reject": bool(p_value < alpha)}
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
